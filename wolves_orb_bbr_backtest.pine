@@ -1,0 +1,595 @@
+//@version=5
+// Wolves ORB + BBR Backtest: the Signals indicator as a strategy for the Strategy Tester
+// Rules adapted from the ORB lessons of NoRiskNoPremium and the BBR lessons of Mr. Banks (WolvesOfWealth community).
+// Use on a 5-minute chart of a US stock or ETF. Every decision is made when the 5-minute candle CLOSES, so labels never repaint.
+// Unofficial and independent: not affiliated with or endorsed by them. For education only, not financial advice.
+// MIT License. Source and notes: https://github.com/adhabnr-ux/wolves-orb-bbr-indicators
+strategy("Wolves ORB + BBR Backtest", shorttitle="Wolves backtest", overlay=true, max_labels_count=500, max_lines_count=200, process_orders_on_close=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1, pyramiding=0, margin_long=0, margin_short=0, commission_type=strategy.commission.percent, commission_value=0, slippage=0)
+
+// ===== Inputs
+gS = "Signals"
+useOrb     = input.bool(true, "ORB: 15-min opening range break, retest, hold (prints BUY labels)", group=gS, display=display.none)
+bbrMode    = input.string("Setup label", "BBR: PMH / PDH / PML / PDL break and retest with the 8/21 EMA", options=["Off", "Setup label", "BUY label"], group=gS, tooltip="Setup label = marks Banks-style setups without calling them a buy. BUY label = treats them like ORB signals. In the backtest only the ORB side showed an edge.", display=display.none)
+useMomo    = input.bool(false, "A+ momentum: also BUY on a strong ORB break candle beyond PDH/PDL (no retest)", group=gS, display=display.none)
+customStr  = input.string("", "Extra key levels (comma-separated, e.g. 729.10, 716.58)", group=gS, tooltip="Traded like BBR levels (break, retest, hold) and counted as the next level when checking room.", display=display.none)
+strikeStep = input.float(1.0, "Strike spacing for the contract idea on the label (0 = hide)", minval=0.0, step=0.5, group=gS, display=display.none)
+gR = "Rules (defaults = the backtested values)"
+kTouch    = input.float(0.50, "Retest zone around the level (x ATR)", step=0.05, minval=0.05, group=gR, display=display.none)
+kFail     = input.float(0.35, "Close back through the level by this much = failed break (x ATR)", step=0.05, minval=0.0, group=gR, display=display.none)
+kStop     = input.float(0.10, "Stop buffer beyond the retest low/high (x ATR)", step=0.05, minval=0.0, group=gR, display=display.none)
+roomR     = input.float(1.0, "Minimum room to the next key level (x the trade's risk)", step=0.25, minval=0.0, group=gR, display=display.none)
+maxFails  = input.int(1, "Failed breaks allowed per level before it is ignored for the day", minval=1, group=gR, display=display.none)
+maxWait   = input.int(24, "Max candles between the break and the entry", minval=2, group=gR, display=display.none)
+orbEnd    = input.int(1200, "Last ORB entry, New York time (HHMM)", group=gR, display=display.none)
+bbrEnd    = input.int(1500, "Last BBR entry, New York time (HHMM)", group=gR, display=display.none)
+cooldown  = input.int(3, "Candles between signals in the same direction", minval=0, group=gR, display=display.none)
+maxPerDay = input.int(4, "Max signals per day", minval=1, group=gR, display=display.none)
+gV = "Display"
+showLv    = input.bool(true, "Show ORB / previous-day / premarket levels", group=gV, display=display.none)
+showMgmt  = input.bool(true, "Show TRIM / EXIT / STOPPED labels and the stop / trim lines", group=gV, display=display.none)
+showTbl   = input.bool(true, "Show the status and stats table", group=gV, display=display.none)
+tblPos    = input.string("Bottom left", "Table position", options=["Bottom left", "Bottom right", "Top right", "Top left", "Middle right"], group=gV, display=display.none)
+showEma   = input.bool(false, "Plot the 8 / 21 EMA the rules use (regular-hours candles only)", group=gV, display=display.none)
+
+// ===== Session helpers (New York time, independent of the chart's time zone)
+NY = "America/New_York"
+hhmm     = hour(time, NY) * 100 + minute(time, NY)
+dNY      = dayofmonth(time, NY)
+isRth    = session.ismarket and hhmm >= 930 and hhmm < 1600
+is5      = timeframe.isminutes and timeframe.multiplier == 5
+firstRth = isRth and (not isRth[1] or dNY != dNY[1])
+conf     = barstate.isconfirmed
+
+// Premarket high / low (04:00-09:30 New York) from 30-minute extended-hours candles, so it works with or without extended hours on the chart
+f_pm() =>
+    var float h = na
+    var float l = na
+    var int pday = na
+    int hm = hour(time, "America/New_York") * 100 + minute(time, "America/New_York")
+    int dd = dayofmonth(time, "America/New_York")
+    bool pm = hm >= 400 and hm < 930
+    bool newPm = pm and (not pm[1] or dd != dd[1])
+    if newPm
+        h := high
+        l := low
+        pday := dd
+    else if pm
+        h := math.max(h, high)
+        l := math.min(l, low)
+    [h, l, pday]
+extTicker = ticker.modify(syminfo.tickerid, session.extended)
+[pmhS, pmlS, pmDayS] = request.security(extTicker, "30", f_pm(), lookahead=barmerge.lookahead_off)
+
+// ===== 8 / 21 EMA and ATR(14) of candle ranges, on regular-hours candles only
+var float e8 = na
+var float e21 = na
+var float atr = na
+if isRth and conf
+    e8 := na(e8) ? close : e8 + (2.0 / 9.0) * (close - e8)
+    e21 := na(e21) ? close : e21 + (2.0 / 22.0) * (close - e21)
+    atr := na(atr) ? high - low : (atr * 13.0 + (high - low)) / 14.0
+
+// ===== Daily levels
+var float dayH = na
+var float dayL = na
+var float pdh = na
+var float pdl = na
+var float pmh = na
+var float pml = na
+var float orh = na
+var float orl = na
+var float orbH = na
+var float orbL = na
+var int barInDay = -1
+var int nSigDay = 0
+var int nSetDay = 0
+var int nDays = 0
+var int lastLong = -99
+var int lastShort = -99
+var int lastBbrL = -99
+var int lastBbrS = -99
+var float prevC = na
+var float lastRthClose = na
+
+// ===== One state machine per level and direction: 0 = waiting for the break, 1 = broken (waiting for the retest and hold), 3 = done
+var float[] mL = array.new_float()
+var int[] mDir = array.new_int()
+var int[] mKind = array.new_int()
+var string[] mName = array.new_string()
+var int[] mSt = array.new_int()
+var int[] mFails = array.new_int()
+var int[] mBrk = array.new_int()
+var bool[] mTouched = array.new_bool()
+var float[] mExt = array.new_float()
+var float[] cLv = array.new_float()
+var int ixOrbH = -1
+var int ixOrbL = -1
+
+f_add(float lvl, int d, int kind, string nm, float c0) =>
+    if not na(lvl)
+        bool gone = kind != 0 and not na(c0) and d * (c0 - lvl) > 0
+        array.push(mL, lvl)
+        array.push(mDir, d)
+        array.push(mKind, kind)
+        array.push(mName, nm)
+        array.push(mSt, gone ? 1 : 0)
+        array.push(mFails, 0)
+        array.push(mBrk, gone ? 0 : -1)
+        array.push(mTouched, false)
+        array.push(mExt, na)
+
+f_room(float c, int d, float v, float cur) =>
+    float r = cur
+    if not na(v)
+        float dist = d * (v - c)
+        if dist > 0.05 and (na(r) or dist < r)
+            r := dist
+    r
+
+f_strike(float px, int d) =>
+    string s = ""
+    if strikeStep > 0
+        float k = d == 1 ? math.ceil(px / strikeStep) * strikeStep : math.floor(px / strikeStep) * strikeStep
+        s := str.tostring(k, "#.##") + (d == 1 ? "C" : "P")
+    s
+
+f_status(int ix) =>
+    string s = "-"
+    if ix >= 0 and ix < array.size(mSt)
+        int st = array.get(mSt, ix)
+        if st == 3
+            s := "signal given"
+        else if st == 1
+            s := array.get(mTouched, ix) ? "RETEST NOW: buy if the candle closes back beyond it" : "broken: wait for the retest"
+        else
+            s := array.get(mFails, ix) >= maxFails ? "failed break: ignored today" : "waiting for a 5m close beyond it"
+    s
+
+// ===== Trade tracking for the stats: in at the signal candle's close, half off at +1R, stop to breakeven, rest out on a close through the 8 EMA or at the end of the day
+var bool inTrade = false
+var int tDir = 0
+var float tEntry = na
+var float tStop = na
+var float tRisk = na
+var bool tTrim = false
+var float tR = 0.0
+var int tStartBar = 0
+var int sN = 0
+var int sHit = 0
+var float sSum = 0.0
+var float sGW = 0.0
+var float sGL = 0.0
+var line lnStop = na
+var line lnTrim = na
+
+bool sigLong = false
+bool sigShort = false
+bool setupLong = false
+bool setupShort = false
+bool evTrim = false
+bool evClose = false
+string sigTxt = ""
+string sigGrade = ""
+string setTxtL = ""
+string setTxtS = ""
+string skipTxt = ""
+int skipDir = 0
+string mgmtTxt = ""
+int mgmtDir = 0
+float sigStop = na
+float closedR = na
+
+if isRth and conf and is5
+    bool wasBusy = inTrade
+    bool lastBar = hhmm >= 1555 or session.islastbar_regular
+    // --- new regular session: roll the levels and reset every state machine
+    if firstRth
+        if inTrade
+            float rr = tR + (tTrim ? 0.5 : 1.0) * tDir * (lastRthClose - tEntry) / tRisk
+            sN += 1
+            sSum += rr
+            sGW += rr > 0 ? rr : 0.0
+            sGL += rr <= 0 ? -rr : 0.0
+            closedR := rr
+            inTrade := false
+        wasBusy := false
+        nDays += 1
+        pdh := dayH
+        pdl := dayL
+        dayH := high
+        dayL := low
+        pmh := pmDayS == dNY ? pmhS : na
+        pml := pmDayS == dNY ? pmlS : na
+        orh := na
+        orl := na
+        orbH := high
+        orbL := low
+        barInDay := 0
+        nSigDay := 0
+        nSetDay := 0
+        lastLong := -99
+        lastShort := -99
+        lastBbrL := -99
+        lastBbrS := -99
+        ixOrbH := -1
+        ixOrbL := -1
+        array.clear(mL)
+        array.clear(mDir)
+        array.clear(mKind)
+        array.clear(mName)
+        array.clear(mSt)
+        array.clear(mFails)
+        array.clear(mBrk)
+        array.clear(mTouched)
+        array.clear(mExt)
+        array.clear(cLv)
+        if customStr != ""
+            string[] parts = str.split(customStr, ",")
+            if array.size(parts) > 0
+                for q = 0 to array.size(parts) - 1
+                    float cv = str.tonumber(str.replace_all(array.get(parts, q), " ", ""))
+                    if not na(cv)
+                        array.push(cLv, cv)
+        if bbrMode != "Off"
+            f_add(pmh, 1, 1, "PMH", close)
+            f_add(pdh, 1, 1, "PDH", close)
+            f_add(pml, -1, 1, "PML", close)
+            f_add(pdl, -1, 1, "PDL", close)
+            if array.size(cLv) > 0
+                for q = 0 to array.size(cLv) - 1
+                    float cv2 = array.get(cLv, q)
+                    f_add(cv2, 1, 2, str.tostring(cv2), close)
+                    f_add(cv2, -1, 2, str.tostring(cv2), close)
+    else
+        barInDay += 1
+        dayH := math.max(dayH, high)
+        dayL := math.min(dayL, low)
+        if hhmm < 945
+            orbH := math.max(orbH, high)
+            orbL := math.min(orbL, low)
+    // --- the opening range is complete once the 09:45 candle starts
+    if na(orh) and hhmm >= 945 and barInDay >= 1 and not na(orbH)
+        orh := orbH
+        orl := orbL
+        if useOrb
+            ixOrbH := array.size(mL)
+            f_add(orh, 1, 0, "ORB HIGH", na)
+            ixOrbL := array.size(mL)
+            f_add(orl, -1, 0, "ORB LOW", na)
+
+    // --- manage the open trade first (the stop is checked before the target: the conservative order)
+    if inTrade
+        bool done = false
+        float sz = tTrim ? 0.5 : 1.0
+        bool hitStop = tDir == 1 ? low <= tStop : high >= tStop
+        if hitStop
+            float px = tStop
+            if tDir == 1 and open < tStop
+                px := open
+            if tDir == -1 and open > tStop
+                px := open
+            tR += sz * tDir * (px - tEntry) / tRisk
+            done := true
+            mgmtTxt := tTrim ? "EXIT rest at breakeven" : "STOPPED"
+        else
+            float fav = tDir == 1 ? high - tEntry : tEntry - low
+            if not tTrim and fav >= tRisk
+                tR += 0.5
+                tTrim := true
+                evTrim := true
+                sz := 0.5
+                tStop := tEntry
+                sHit += 1
+                mgmtTxt := "TRIM half (+1R), stop to breakeven"
+            if tTrim and tDir * (close - e8) < 0 and barInDay > tStartBar + 1
+                tR += sz * tDir * (close - tEntry) / tRisk
+                done := true
+                mgmtTxt := evTrim ? "TRIM half (+1R) and EXIT rest (close through 8 EMA)" : "EXIT runner (close through 8 EMA)"
+            else if lastBar
+                tR += sz * tDir * (close - tEntry) / tRisk
+                done := true
+                mgmtTxt := evTrim ? "TRIM half (+1R) and EXIT rest (end of day)" : "EXIT (end of day)"
+        mgmtDir := tDir
+        if done
+            sN += 1
+            sSum += tR
+            sGW += tR > 0 ? tR : 0.0
+            sGL += tR <= 0 ? -tR : 0.0
+            closedR := tR
+            evClose := true
+            inTrade := false
+
+    // --- run every level's break, retest, hold state machine
+    bool cOrbL = false
+    bool cOrbS = false
+    bool cBbrL = false
+    bool cBbrS = false
+    float stOrbL = na
+    float stOrbS = na
+    float stBbrL = na
+    float stBbrS = na
+    string nmBbrL = ""
+    string nmBbrS = ""
+    bool apOrbL = false
+    bool apOrbS = false
+    bool apBbrL = false
+    bool apBbrS = false
+    bool momoL = false
+    bool momoS = false
+    int nM = array.size(mL)
+    if nM > 0 and not firstRth and not na(atr) and not na(prevC)
+        for k = 0 to nM - 1
+            int st = array.get(mSt, k)
+            if st == 3
+                continue
+            int kind = array.get(mKind, k)
+            if hhmm > (kind == 0 ? orbEnd : bbrEnd)
+                continue
+            float L = array.get(mL, k)
+            int d = array.get(mDir, k)
+            float tol = kTouch * atr
+            float ftol = kFail * atr
+            float pdLv = d == 1 ? pdh : pdl
+            float pmLv = d == 1 ? pmh : pml
+            if st == 0
+                // break = a 5-minute close across the level
+                if d * (close - L) > 0 and d * (prevC - L) <= 0 and array.get(mFails, k) < maxFails
+                    array.set(mSt, k, 1)
+                    array.set(mBrk, k, barInDay)
+                    array.set(mTouched, k, false)
+                    array.set(mExt, k, na)
+                    if useMomo and kind == 0 and barInDay >= 3
+                        float rng = high - low
+                        bool aplus = not na(pdLv) and d * (close - pdLv) > 0
+                        bool strong = rng >= 1.2 * atr and d * (close - open) > 0 and (d == 1 ? high - close <= 0.25 * rng : close - low <= 0.25 * rng)
+                        float mstop = L - d * kStop * atr
+                        if aplus and strong and d * (close - mstop) <= 2.5 * atr
+                            array.set(mSt, k, 3)
+                            if d == 1
+                                cOrbL := true
+                                stOrbL := mstop
+                                apOrbL := true
+                                momoL := true
+                            else
+                                cOrbS := true
+                                stOrbS := mstop
+                                apOrbS := true
+                                momoS := true
+                continue
+            // broken: a close back through the level kills the break
+            if d * (close - L) < -ftol
+                array.set(mSt, k, 0)
+                array.set(mFails, k, array.get(mFails, k) + 1)
+                continue
+            if barInDay - array.get(mBrk, k) > maxWait
+                array.set(mSt, k, 0)
+                continue
+            // retest = price trades back into the zone around the level (BBR: the level or the 8 EMA, whichever is closer to price)
+            float zone = kind == 0 ? L : (d == 1 ? math.max(L, e8) : math.min(L, e8))
+            bool inzone = d == 1 ? low <= zone + tol : high >= zone - tol
+            bool touched = array.get(mTouched, k)
+            float ext = array.get(mExt, k)
+            if inzone
+                touched := true
+                ext := d == 1 ? (na(ext) ? low : math.min(ext, low)) : (na(ext) ? high : math.max(ext, high))
+            else if touched
+                ext := d == 1 ? math.min(ext, low) : math.max(ext, high)
+            array.set(mTouched, k, touched)
+            array.set(mExt, k, ext)
+            if not touched or barInDay == array.get(mBrk, k) or barInDay < 3
+                continue
+            // hold = the candle closes back beyond the level and on the trend side of the 8 EMA (BBR also needs 8 over 21 and a candle in the trade direction)
+            bool ok = d * (close - L) > 0 and d * (close - e8) > 0
+            if kind != 0
+                ok := ok and d * (e8 - e21) > 0 and d * (close - open) > 0
+            if not ok
+                continue
+            float stp = ext - d * kStop * atr
+            float risk = d * (close - stp)
+            if risk < 0.35 * atr
+                stp := close - d * 0.35 * atr
+                risk := 0.35 * atr
+            if risk > 2.5 * atr
+                array.set(mSt, k, 0)
+                continue
+            // room: the next key level ahead must be at least 1R away, otherwise keep waiting
+            float room = na
+            room := f_room(close, d, pdh, room)
+            room := f_room(close, d, pdl, room)
+            room := f_room(close, d, pmh, room)
+            room := f_room(close, d, pml, room)
+            room := f_room(close, d, orh, room)
+            room := f_room(close, d, orl, room)
+            if array.size(cLv) > 0
+                for q = 0 to array.size(cLv) - 1
+                    room := f_room(close, d, array.get(cLv, q), room)
+            if not na(room) and room < roomR * risk
+                continue
+            bool beyondPd = not na(pdLv) and d * (close - pdLv) > 0
+            bool ap = kind == 0 ? beyondPd : beyondPd and (na(pmLv) or d * (close - pmLv) > 0)
+            array.set(mSt, k, 3)
+            string nm = array.get(mName, k)
+            if kind == 0
+                if d == 1
+                    cOrbL := true
+                    stOrbL := stp
+                    apOrbL := ap
+                else
+                    cOrbS := true
+                    stOrbS := stp
+                    apOrbS := ap
+            else
+                if d == 1
+                    stBbrL := cBbrL ? math.max(stBbrL, stp) : stp
+                    nmBbrL := cBbrL ? nmBbrL + " + " + nm : nm
+                    apBbrL := apBbrL or ap
+                    cBbrL := true
+                else
+                    stBbrS := cBbrS ? math.min(stBbrS, stp) : stp
+                    nmBbrS := cBbrS ? nmBbrS + " + " + nm : nm
+                    apBbrS := apBbrS or ap
+                    cBbrS := true
+
+    // --- candidates become signals: same-candle setups merge, then the cooldown and the daily cap apply
+    bool bbrBuy = bbrMode == "BUY label"
+    bool candL = cOrbL or (bbrBuy and cBbrL)
+    bool candS = cOrbS or (bbrBuy and cBbrS)
+    if candL and barInDay - lastLong >= cooldown and nSigDay < maxPerDay
+        lastLong := barInDay
+        nSigDay += 1
+        float s1 = cOrbL ? stOrbL : stBbrL
+        if cOrbL and bbrBuy and cBbrL
+            s1 := math.max(stOrbL, stBbrL)
+        bool a1 = (cOrbL and apOrbL) or (bbrBuy and cBbrL and apBbrL)
+        string t1 = (cOrbL ? (momoL ? "ORB momentum break" : "ORB HIGH retest held") : "") + (cOrbL and cBbrL ? " + " : "") + (cBbrL ? "BBR " + nmBbrL : "")
+        if wasBusy
+            skipTxt := "Calls setup skipped (already in a trade)\n" + t1
+            skipDir := 1
+        else
+            sigLong := true
+            sigStop := s1
+            sigGrade := a1 ? "A+" : "A"
+            sigTxt := t1
+            inTrade := true
+            tDir := 1
+            tEntry := close
+            tStop := s1
+            tRisk := close - s1
+            tTrim := false
+            tR := 0.0
+            tStartBar := barInDay
+    if candS and barInDay - lastShort >= cooldown and nSigDay < maxPerDay
+        lastShort := barInDay
+        nSigDay += 1
+        float s2 = cOrbS ? stOrbS : stBbrS
+        if cOrbS and bbrBuy and cBbrS
+            s2 := math.min(stOrbS, stBbrS)
+        bool a2 = (cOrbS and apOrbS) or (bbrBuy and cBbrS and apBbrS)
+        string t2 = (cOrbS ? (momoS ? "ORB momentum break" : "ORB LOW retest rejected") : "") + (cOrbS and cBbrS ? " + " : "") + (cBbrS ? "BBR " + nmBbrS : "")
+        if wasBusy or sigLong
+            skipTxt := "Puts setup skipped (already in a trade)\n" + t2
+            skipDir := -1
+        else
+            sigShort := true
+            sigStop := s2
+            sigGrade := a2 ? "A+" : "A"
+            sigTxt := t2
+            inTrade := true
+            tDir := -1
+            tEntry := close
+            tStop := s2
+            tRisk := s2 - close
+            tTrim := false
+            tR := 0.0
+            tStartBar := barInDay
+    if bbrMode == "Setup label"
+        if cBbrL and barInDay - lastBbrL >= cooldown and nSetDay < maxPerDay
+            lastBbrL := barInDay
+            nSetDay += 1
+            setupLong := true
+            setTxtL := nmBbrL + "\nstop " + str.tostring(stBbrL, format.mintick)
+        if cBbrS and barInDay - lastBbrS >= cooldown and nSetDay < maxPerDay
+            lastBbrS := barInDay
+            nSetDay += 1
+            setupShort := true
+            setTxtS := nmBbrS + "\nstop " + str.tostring(stBbrS, format.mintick)
+    prevC := close
+    lastRthClose := close
+
+// ===== Labels and lines
+cBuy = color.new(#00c853, 0)
+cSell = color.new(#ff1744, 0)
+if sigLong or sigShort
+    int d0 = sigLong ? 1 : -1
+    float rk = math.abs(close - sigStop)
+    float tp = close + d0 * rk
+    string side = sigLong ? "BUY CALLS" : "BUY PUTS"
+    string k0 = f_strike(close, d0)
+    string body = side + (k0 != "" ? " " + k0 : "") + " @" + str.tostring(close, format.mintick) + "\n" + sigGrade + "  " + sigTxt + "\nstop " + str.tostring(sigStop, format.mintick) + "  trim " + str.tostring(tp, format.mintick)
+    string tip = side + " now: this 5-minute candle just closed at " + str.tostring(close, format.mintick) + "\nSetup: " + sigTxt + " (grade " + sigGrade + ")\nStop: price trading through " + str.tostring(sigStop, format.mintick) + (sigLong ? " (below the retest low)" : " (above the retest high)") + "\nTrim half at " + str.tostring(tp, format.mintick) + " (+1R), then move the stop to breakeven\nRunner: out on a 5-minute close through the 8 EMA, or at 15:55 New York time" + (k0 != "" ? "\nContract used in the test: 0DTE " + k0 + " (first out-of-the-money strike)" : "")
+    label.new(bar_index, sigLong ? low : high, body, yloc=sigLong ? yloc.belowbar : yloc.abovebar, style=sigLong ? label.style_label_up : label.style_label_down, color=sigLong ? cBuy : cSell, textcolor=color.white, size=size.normal, tooltip=tip)
+    if showMgmt
+        lnStop := line.new(bar_index, sigStop, bar_index + 1, sigStop, color=cSell, style=line.style_dotted, width=2)
+        lnTrim := line.new(bar_index, tp, bar_index + 1, tp, color=cBuy, style=line.style_dotted, width=2)
+else if showMgmt and (inTrade or evClose)
+    if not na(lnStop)
+        line.set_x2(lnStop, bar_index)
+    if not na(lnTrim) and (not tTrim or evTrim)
+        line.set_x2(lnTrim, bar_index)
+    if evTrim and inTrade
+        lnStop := line.new(bar_index, tEntry, bar_index + 1, tEntry, color=color.new(color.gray, 0), style=line.style_dotted, width=2)
+if setupLong and not sigLong
+    label.new(bar_index, low, "BBR calls: " + setTxtL, yloc=yloc.belowbar, style=label.style_label_up, color=color.new(#2962ff, 20), textcolor=color.white, size=size.small, tooltip="Banks-style setup: the level broke, the retest held, the 8 EMA is over the 21 EMA.\nOn its own this pattern tested flat, so treat it as a watch signal, not an automatic buy.")
+if setupShort and not sigShort
+    label.new(bar_index, high, "BBR puts: " + setTxtS, yloc=yloc.abovebar, style=label.style_label_down, color=color.new(#ff6d00, 20), textcolor=color.white, size=size.small, tooltip="Banks-style setup: the level was lost, the retest was rejected, the 8 EMA is under the 21 EMA.\nOn its own this pattern tested flat, so treat it as a watch signal, not an automatic buy.")
+if skipTxt != ""
+    label.new(bar_index, skipDir == 1 ? low : high, skipTxt, yloc=skipDir == 1 ? yloc.belowbar : yloc.abovebar, style=skipDir == 1 ? label.style_label_up : label.style_label_down, color=color.new(color.gray, 40), textcolor=color.white, size=size.small)
+if showMgmt and mgmtTxt != ""
+    string rTxt = evClose ? "  (" + (closedR > 0 ? "+" : "") + str.tostring(closedR, "#.##") + "R)" : ""
+    label.new(bar_index, mgmtDir == 1 ? high : low, mgmtTxt + rTxt, yloc=mgmtDir == 1 ? yloc.abovebar : yloc.belowbar, style=mgmtDir == 1 ? label.style_label_down : label.style_label_up, color=color.new(color.gray, 25), textcolor=color.white, size=size.small)
+
+// ===== Levels and EMAs
+plot(showLv and isRth ? orh : na, "ORB high", color=color.new(color.white, 15), style=plot.style_linebr, linewidth=2)
+plot(showLv and isRth ? orl : na, "ORB low", color=color.new(color.white, 15), style=plot.style_linebr, linewidth=2)
+plot(showLv and isRth and not firstRth ? pdh : na, "Previous day high", color=color.new(#ff5252, 25), style=plot.style_linebr)
+plot(showLv and isRth and not firstRth ? pdl : na, "Previous day low", color=color.new(#69f0ae, 25), style=plot.style_linebr)
+plot(showLv and isRth ? pmh : na, "Premarket high", color=color.new(color.gray, 20), style=plot.style_circles)
+plot(showLv and isRth ? pml : na, "Premarket low", color=color.new(color.gray, 20), style=plot.style_circles)
+plot(showEma ? e8 : na, "EMA 8 (regular hours)", color=color.orange)
+plot(showEma ? e21 : na, "EMA 21 (regular hours)", color=color.red)
+
+// ===== Status and stats table (stats = every BUY signal on the loaded history, managed as described above)
+f_pos(string p) =>
+    p == "Top right" ? position.top_right : p == "Bottom right" ? position.bottom_right : p == "Top left" ? position.top_left : p == "Middle right" ? position.middle_right : position.bottom_left
+var table tb = table.new(f_pos(tblPos), 2, 6, bgcolor=color.new(#101418, 0), border_width=1, border_color=color.new(color.gray, 60), frame_width=1, frame_color=color.new(color.gray, 40))
+f_cell(int r, string a, string b, color cb) =>
+    table.cell(tb, 0, r, a, text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+    table.cell(tb, 1, r, b, text_color=cb, text_size=size.small, text_halign=text.align_left)
+if showTbl and barstate.islast
+    string pf = sGL > 0 ? str.tostring(sGW / sGL, "#.##") : "-"
+    string state = not is5 ? "SWITCH TO THE 5-MINUTE CHART" : inTrade ? (tDir == 1 ? "IN CALLS from " : "IN PUTS from ") + str.tostring(tEntry, format.mintick) + (tTrim ? " (trimmed, stop at entry)" : ", stop " + str.tostring(tStop, format.mintick)) : "no open signal"
+    bool closedWin = not isRth or hhmm > orbEnd
+    string stH = na(orh) ? "forms 09:30-09:45 New York" : not useOrb ? "ORB off" : closedWin ? "window closed for today" : f_status(ixOrbH)
+    string stL = na(orl) ? "forms 09:30-09:45 New York" : not useOrb ? "ORB off" : closedWin ? "window closed for today" : f_status(ixOrbL)
+    f_cell(0, "Wolves ORB + BBR", state, not is5 ? color.red : inTrade ? color.yellow : color.white)
+    f_cell(1, "ORB high " + (na(orh) ? "" : str.tostring(orh, format.mintick)), stH, color.white)
+    f_cell(2, "ORB low " + (na(orl) ? "" : str.tostring(orl, format.mintick)), stL, color.white)
+    f_cell(3, "PDH / PDL    PMH / PML", (na(pdh) ? "-" : str.tostring(pdh, format.mintick) + " / " + str.tostring(pdl, format.mintick)) + "    " + (na(pmh) ? "-" : str.tostring(pmh, format.mintick) + " / " + str.tostring(pml, format.mintick)), color.white)
+    f_cell(4, "Tested: " + str.tostring(sN) + " BUY signals over " + str.tostring(nDays) + " days", sN > 0 ? str.tostring(100.0 * sHit / sN, "#.#") + "% reached +1R (half off)" : "-", color.white)
+    f_cell(5, (tblPos == "Bottom left" ? "            " : "") + "Average " + (sN > 0 ? str.tostring(sSum / sN, "#.##") : "-") + " R per signal, total " + str.tostring(sSum, "#.#") + " R", "profit factor " + pf, color.white)
+
+
+// ===== Values for the Data Window (used to check the script against the Python backtest)
+plot(sigLong ? 1 : sigShort ? -1 : 0, "Signal (1 calls, -1 puts)", display=display.data_window)
+plot(math.round_to_mintick(sigStop), "Signal stop", display=display.data_window)
+plot(closedR, "Closed trade R", display=display.data_window)
+plot(setupLong ? 1 : setupShort ? -1 : 0, "BBR setup (1 calls, -1 puts)", display=display.data_window)
+plot(sN, "Signals so far", display=display.data_window)
+plot(sSum, "Total R so far", display=display.data_window)
+plot(sigLong or sigShort ? math.round_to_mintick(close + (sigLong ? 1.0 : -1.0) * math.abs(close - sigStop)) : na, "Signal trim", display=display.data_window)
+
+// ===== Strategy Tester orders: in at the signal candle's close, half off at +1R, stop to breakeven, rest out on a close through the 8 EMA or at the end of the day
+riskUsd = input.float(100.0, "Dollars risked per trade (share size = this / stop distance)", minval=1.0, group="Strategy Tester")
+var float xQty = 0.0
+var float xEntry = na
+var bool xTrim = false
+var int xBar = 0
+if isRth and conf and is5
+    if strategy.position_size != 0
+        if not xTrim and math.abs(strategy.position_size) < xQty - 0.5
+            xTrim := true
+            strategy.exit("run", from_entry="pos", stop=xEntry, comment="breakeven")
+        if xTrim and (strategy.position_size > 0 ? close < e8 : close > e8) and barInDay > xBar + 1
+            strategy.close("pos", comment="8 EMA close")
+        else if hhmm >= 1555 or session.islastbar_regular or firstRth
+            strategy.close("pos", comment="end of day")
+    if (sigLong or sigShort) and strategy.position_size == 0
+        float rsk = math.abs(close - sigStop)
+        float tp2 = sigLong ? close + rsk : close - rsk
+        xQty := math.max(2.0, 2.0 * math.round(riskUsd / rsk / 2.0))
+        xEntry := close
+        xTrim := false
+        xBar := barInDay
+        strategy.entry("pos", sigLong ? strategy.long : strategy.short, qty=xQty, comment=sigLong ? "BUY CALLS" : "BUY PUTS")
+        strategy.exit("trim", from_entry="pos", qty_percent=50, limit=tp2, stop=sigStop, comment_profit="trim +1R", comment_loss="stop")
+        strategy.exit("run", from_entry="pos", stop=sigStop, comment="stop")
